@@ -1,0 +1,27 @@
+# Runtime output — never commit these
+leads.csv
+leads_*.csv
+pipeline_state.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.env
+
+# Config with secrets (keep the example, ignore the real one)
+config.yaml
+
+# Logs
+*.log
+
+# macOS
+.DS_Store
+
+# Editor
+.idea/
+.vscode/
+*.swp

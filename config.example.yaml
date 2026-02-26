@@ -1,0 +1,23 @@
+# ecom-lead-pipeline configuration
+# Copy to config.yaml and pass with: python3 pipeline.py --config config.yaml
+
+# Output files
+out: leads.csv
+state: pipeline_state.txt
+
+# Search settings
+max_results: 30        # Max domains collected per search query
+delay_min: 2.0         # Min seconds between search queries
+delay_max: 5.0         # Max seconds between search queries
+
+# Per-domain crawl settings
+timeout: 15            # HTTP request timeout (seconds)
+sleep_min: 0.5         # Min seconds between page fetches within one domain
+sleep_max: 1.5         # Max seconds between page fetches within one domain
+
+# HTTP identity (include contact for responsible scraping)
+user_agent: "QNCT-LeadPipeline/1.0 (+contact: your@email.com)"
+
+# Feature flags (can also be set via CLI --no-instagram / --no-directories)
+# use_instagram: true
+# use_directories: true
