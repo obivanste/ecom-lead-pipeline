@@ -1,5 +1,4 @@
 # Runtime output — never commit these
-leads.csv
 leads_*.csv
 pipeline_state.txt
 
