@@ -10,7 +10,7 @@ Usage:
     python3 pipeline.py
     python3 pipeline.py --out leads.csv --state pipeline_state.txt
     python3 pipeline.py --serpapi-key YOUR_KEY
-    python3 pipeline.py --no-instagram --no-directories --verbose
+    python3 pipeline.py --no-directories --verbose
     python3 pipeline.py --delay-min 1.0 --delay-max 3.0
 """
 
@@ -74,14 +74,13 @@ ECOM_QUERIES: List[str] = [
     '"web shop" "Novi Sad"',
     '"web shop" "Novi Sad" "dostava"',
     '"online prodavnica" "Niš"',
-]
 
-INSTAGRAM_QUERIES: List[str] = [
-    'site:instagram.com "shop" "Srbija"',
-    'site:instagram.com "prodavnica" "Beograd"',
-    'site:instagram.com "webshop" "dostava"',
-    'site:instagram.com "narudžbine" "DM"',
-    'site:instagram.com "poručite" "Srbija"',
+    # Untapped segments (.rs domain targeting)
+    '"online shop" site:.rs "plaćanje"',
+    '"web shop" site:.rs "kontakt"',
+    '"kupovina online" "Srbija" "RSD"',
+    '"dodaj u korpu" site:.rs',
+    '"narudžbina" "dostava" "RSD"',
 ]
 
 DIRECTORY_URLS: List[str] = [
@@ -103,6 +102,7 @@ EXCLUDED_DOMAINS: Set[str] = {
 EXCLUDED_EXTENSIONS: Set[str] = {
     ".pdf", ".jpg", ".jpeg", ".png", ".gif",
     ".doc", ".docx", ".xls", ".xlsx",
+    ".zip", ".rar", ".tar", ".gz", ".mp4", ".mp3",
 }
 
 INVALID_DOMAIN_WORDS: List[str] = [
@@ -221,6 +221,10 @@ def is_valid_domain(d: str) -> bool:
     if any(d.lower() == word for word in INVALID_DOMAIN_WORDS):
         return False
     if d.endswith((".py", ".js", ".css", ".html", ".txt", ".json", ".xml")):
+        return False
+    # Only accept Serbian/Balkan/common TLDs relevant to this pipeline
+    tld = d.rsplit(".", 1)[-1].lower()
+    if tld not in {"rs", "com", "yu", "ba", "hr", "me", "mk", "si"}:
         return False
     return True
 
@@ -663,8 +667,6 @@ async def run_pipeline(args: argparse.Namespace) -> None:
     stats: Dict[str, int] = {"total": 0, "valid": 0, "review": 0, "skip": 0}
 
     all_queries = list(ECOM_QUERIES)
-    if not args.no_instagram:
-        all_queries.extend(INSTAGRAM_QUERIES)
 
     ssl_ctx = make_ssl_context()
     connector = aiohttp.TCPConnector(ssl=ssl_ctx, limit=5)
@@ -735,7 +737,7 @@ Examples:
   python3 pipeline.py
   python3 pipeline.py --out leads.csv --state pipeline_state.txt
   python3 pipeline.py --serpapi-key YOUR_KEY
-  python3 pipeline.py --no-instagram --no-directories --verbose
+  python3 pipeline.py --no-directories --verbose
   python3 pipeline.py --delay-min 1.0 --delay-max 3.0
   python3 pipeline.py --config config.yaml
         """,
@@ -748,8 +750,6 @@ Examples:
                    help="YAML config file to load defaults from")
     p.add_argument("--serpapi-key", default=None,
                    help="SerpAPI key — uses DuckDuckGo if omitted")
-    p.add_argument("--no-instagram", action="store_true",
-                   help="Skip Instagram search queries")
     p.add_argument("--no-directories", action="store_true",
                    help="Skip Serbian business directory scraping")
     p.add_argument("--delay-min", type=float, default=2.0,
