@@ -88,6 +88,49 @@ DIRECTORY_URLS: List[str] = [
     "https://www.pfrserbia.com",
     "https://www.komora.net",
     "https://www.yell.rs",
+    "https://www.yellowpages.rs",
+    "https://www.firme.rs",
+    "https://www.poslovnisrbija.com",
+    "https://www.bizportal.rs",
+    "https://www.saznaj.rs",
+]
+
+# Known listing/category entry-point paths per directory domain
+DIRECTORY_SEEDS: Dict[str, List[str]] = {
+    "privredni-imenik.com": [
+        "/firme", "/pretraga", "/kategorije",
+    ],
+    "pfrserbia.com": [
+        "/firme", "/pretraga", "/registar",
+    ],
+    "komora.net": [
+        "/clanovi", "/privredne-komore", "/members",
+    ],
+    "yell.rs": [
+        "/firme", "/pretragafirmi", "/kategorije",
+    ],
+    "yellowpages.rs": [
+        "/firme", "/pretraga", "/kategorije",
+    ],
+    "firme.rs": [
+        "/pretraga", "/kategorije", "/listing",
+    ],
+    "poslovnisrbija.com": [
+        "/firme", "/pretraga", "/kategorije",
+    ],
+    "bizportal.rs": [
+        "/firme", "/pretraga", "/kategorije",
+    ],
+    "saznaj.rs": [
+        "/firme", "/pretraga", "/kategorije",
+    ],
+}
+
+# URL path/query substrings that identify a page worth following inside a directory
+LISTING_PATH_PATTERNS: List[str] = [
+    "firm", "pretraga", "kategorij", "category", "listing",
+    "clanovi", "member", "page=", "p=", "start=", "offset=",
+    "stranica", "results", "search", "registar",
 ]
 
 # --- Validation ---
@@ -117,6 +160,7 @@ CONTACT_PATHS: List[str] = [
     "/uslovi-koriscenja", "/uslovi-kupovine", "/terms", "/privacy",
     "/politika-privatnosti", "/isporuka", "/dostava",
     "/reklamacije", "/povracaj", "/returns", "/impressum",
+    "/kontakt-sa-nama", "/tim", "/impresum", "/info",
 ]
 
 # --- Keywords ---
@@ -159,7 +203,13 @@ DEFAULT_USER_AGENT = "QNCT-LeadPipeline/1.0 (+contact: stevanm.biz@gmail.com)"
 # --- Regex ---
 
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
-PHONE_RE = re.compile(r"(\+381[\s\-./]?\d{1,2}[\s\-./]?\d{2,3}[\s\-./]?\d{3,4})")
+
+# International format: +381 XX XXX XXXX
+_PHONE_INTL = r"\+381[\s\-./]?\d{1,2}[\s\-./]?\d{3,4}[\s\-./]?\d{3,4}"
+# Local format: 06X mobile (10 digits) or 0XX landline (Belgrade 011, NS 021, Niš 018, etc.)
+# Requires separator or word boundary after to avoid matching random numbers
+_PHONE_LOCAL = r"0(?:6[0-9]|1[0-9]|2[0-9]|3[0-9])[\s\-./]?\d{3,4}[\s\-./]?\d{3,4}"
+PHONE_RE = re.compile(rf"({_PHONE_INTL}|{_PHONE_LOCAL})")
 DOMAIN_RE = re.compile(
     r"\b(?:https?://)?(?:www\.)?([a-z0-9][-a-z0-9]*(?:\.[a-z0-9][-a-z0-9]*)+)\b",
     re.IGNORECASE,
@@ -300,16 +350,41 @@ def extract_emails(html: str, soup: Optional[BeautifulSoup] = None) -> List[str]
     return sorted(filtered)
 
 
-def extract_phones(html: str) -> List[str]:
-    """Find +381 format Serbian numbers."""
+def _normalize_phone(raw: str) -> Optional[str]:
+    """
+    Strip separators and convert local Serbian format to +381.
+    Returns None if the result is too short to be a real number.
+    """
+    clean = re.sub(r"[\s\-./()]", "", raw)
+    if clean.startswith("+381"):
+        return clean if len(clean) >= 11 else None
+    if clean.startswith("0") and len(clean) >= 9:
+        return "+381" + clean[1:]
+    return None
+
+
+def extract_phones(html: str, soup: Optional[BeautifulSoup] = None) -> List[str]:
+    """
+    Find Serbian phone numbers in both international (+381) and local (0XX) formats.
+    Also checks <a href='tel:'> links, which often carry the cleanest number.
+    Normalizes everything to +381 international format.
+    """
     if not html:
         return []
-    phones = PHONE_RE.findall(html)
-    normalized = []
-    for p in phones:
-        clean = re.sub(r"[\s\-./]", "", p)
-        if len(clean) >= 10:
-            normalized.append(clean)
+    raw_matches: List[str] = PHONE_RE.findall(html)
+
+    # tel: href links are reliable — extract them directly
+    if soup is None:
+        soup = BeautifulSoup(html, "lxml")
+    for a in soup.select("a[href^='tel:']"):
+        href = a.get("href", "").replace("tel:", "").strip()
+        raw_matches.append(href)
+
+    normalized: List[str] = []
+    for raw in raw_matches:
+        n = _normalize_phone(raw)
+        if n:
+            normalized.append(n)
     return list(set(normalized))
 
 
@@ -522,22 +597,79 @@ async def scrape_directory(
     session: aiohttp.ClientSession,
     directory_url: str,
     timeout: int = 15,
+    max_pages: int = 30,
 ) -> List[str]:
-    """Fetch directory homepage, extract all valid domain tokens."""
-    try:
-        html = await fetch_async(session, directory_url, timeout)
+    """
+    Deep-crawl a business directory:
+      1. Start from the homepage + known listing/category seed paths.
+      2. Follow internal links whose paths match listing/pagination patterns.
+      3. On each visited page, collect external <a href> links as business domains.
+
+    This replaces the old single-page text-regex approach which returned mostly
+    CDN/analytics junk instead of actual business websites.
+    """
+    dir_domain = normalize_domain(directory_url)
+    collected: Set[str] = set()
+    visited: Set[str] = set()
+
+    # Seed queue: homepage + any known listing entry points for this directory
+    queue: List[str] = [directory_url]
+    for path in DIRECTORY_SEEDS.get(dir_domain or "", []):
+        seed = directory_url.rstrip("/") + "/" + path.lstrip("/")
+        if seed not in queue:
+            queue.append(seed)
+
+    pages_crawled = 0
+
+    while queue and pages_crawled < max_pages:
+        url = queue.pop(0)
+        if url in visited:
+            continue
+        visited.add(url)
+
+        html = await fetch_async(session, url, timeout)
         if not html:
-            return []
-        raw = extract_domains_from_text(html)
-        result = []
-        for d in raw:
-            nd = normalize_domain(d)
-            if nd and extract_domain(nd):
-                result.append(nd)
-        return list(set(result))
-    except Exception as exc:
-        logger.warning(f"Directory {directory_url} failed: {exc}")
-        return []
+            continue
+
+        pages_crawled += 1
+        soup = BeautifulSoup(html, "lxml")
+
+        for a_tag in soup.select("a[href]"):
+            href = (a_tag.get("href") or "").strip()
+            if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+
+            abs_url = urljoin(url, href)
+            try:
+                parsed = urlparse(abs_url)
+            except Exception:
+                continue
+
+            link_domain = parsed.netloc.lower()
+            if link_domain.startswith("www."):
+                link_domain = link_domain[4:]
+
+            if not link_domain:
+                continue
+
+            if dir_domain and link_domain == dir_domain:
+                # Internal link — follow if it looks like a listing/pagination page
+                path_and_query = (parsed.path + "?" + parsed.query).lower()
+                if (
+                    any(pat in path_and_query for pat in LISTING_PATH_PATTERNS)
+                    and abs_url not in visited
+                    and len(queue) < 100
+                ):
+                    queue.append(abs_url)
+            else:
+                # External link — candidate business website
+                domain = extract_domain(abs_url)
+                if domain:
+                    collected.add(domain)
+
+    logger.debug(f"  Directory deep-crawl: {pages_crawled} pages visited, "
+                 f"{len(collected)} external domains found")
+    return list(collected)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 12. SITE CRAWLER
@@ -576,7 +708,7 @@ async def crawl_site_async(
     best_ecom = score_text(html, ECOM_KEYWORDS)
     best_srb = score_text(html, SERBIA_KEYWORDS)
     all_emails = extract_emails(html, soup)
-    all_phones = extract_phones(html)
+    all_phones = extract_phones(html, soup)
     socials = extract_socials(soup)
 
     for path in CONTACT_PATHS[1:]:  # skip "/" — already fetched
@@ -589,7 +721,7 @@ async def crawl_site_async(
         best_ecom = max(best_ecom, score_text(page_html, ECOM_KEYWORDS))
         best_srb = max(best_srb, score_text(page_html, SERBIA_KEYWORDS))
         all_emails.extend(extract_emails(page_html, page_soup))
-        all_phones.extend(extract_phones(page_html))
+        all_phones.extend(extract_phones(page_html, page_soup))
         for k, v in extract_socials(page_soup).items():
             if k not in socials:
                 socials[k] = v
@@ -676,32 +808,38 @@ async def run_pipeline(args: argparse.Namespace) -> None:
         async with aiohttp.ClientSession(connector=connector, headers=headers) as session:
 
             # ── Phase 1: Search queries ──────────────────────────────────────
-            logger.info(f"Phase 1: Running {len(all_queries)} search queries...")
-            for i, query in enumerate(all_queries, 1):
-                logger.info(f"[Query {i}/{len(all_queries)}] {query}")
-                domains = await run_query(
-                    query,
-                    serpapi_key=args.serpapi_key,
-                    max_results=args.max_results,
-                )
-                logger.info(f"  Found {len(domains)} raw domains")
-
-                for domain in domains:
-                    await _process_domain(
-                        session, domain, args, seen, writer, fh, stats
+            if not args.directories_only:
+                logger.info(f"Phase 1: Running {len(all_queries)} search queries...")
+                for i, query in enumerate(all_queries, 1):
+                    logger.info(f"[Query {i}/{len(all_queries)}] {query}")
+                    domains = await run_query(
+                        query,
+                        serpapi_key=args.serpapi_key,
+                        max_results=args.max_results,
                     )
+                    logger.info(f"  Found {len(domains)} raw domains")
 
-                if i < len(all_queries):
-                    delay = random.uniform(args.delay_min, args.delay_max)
-                    logger.debug(f"  Waiting {delay:.1f}s before next query...")
-                    await asyncio.sleep(delay)
+                    for domain in domains:
+                        await _process_domain(
+                            session, domain, args, seen, writer, fh, stats
+                        )
+
+                    if i < len(all_queries):
+                        delay = random.uniform(args.delay_min, args.delay_max)
+                        logger.debug(f"  Waiting {delay:.1f}s before next query...")
+                        await asyncio.sleep(delay)
+            else:
+                logger.info("Phase 1: Skipped (--directories-only)")
 
             # ── Phase 2: Directories ─────────────────────────────────────────
             if not args.no_directories:
-                logger.info(f"Phase 2: Scraping {len(DIRECTORY_URLS)} business directories...")
+                logger.info(f"Phase 2: Scraping {len(DIRECTORY_URLS)} business directories "
+                            f"(deep crawl, up to {args.dir_max_pages} pages each)...")
                 for j, dir_url in enumerate(DIRECTORY_URLS, 1):
                     logger.info(f"[Directory {j}/{len(DIRECTORY_URLS)}] {dir_url}")
-                    dir_domains = await scrape_directory(session, dir_url, args.timeout)
+                    dir_domains = await scrape_directory(
+                        session, dir_url, args.timeout, args.dir_max_pages
+                    )
                     logger.info(f"  Found {len(dir_domains)} domains")
 
                     for domain in dir_domains:
@@ -752,6 +890,10 @@ Examples:
                    help="SerpAPI key — uses DuckDuckGo if omitted")
     p.add_argument("--no-directories", action="store_true",
                    help="Skip Serbian business directory scraping")
+    p.add_argument("--directories-only", action="store_true",
+                   help="Skip search queries; run only the directory scraping phase")
+    p.add_argument("--dir-max-pages", type=int, default=30,
+                   help="Max pages to deep-crawl per directory (default: 30)")
     p.add_argument("--delay-min", type=float, default=2.0,
                    help="Min delay between search queries in seconds (default: 2.0)")
     p.add_argument("--delay-max", type=float, default=5.0,
