@@ -24,3 +24,5 @@ config.yaml
 .idea/
 .vscode/
 *.swp
+leads.csv
+leads.csv.bak
